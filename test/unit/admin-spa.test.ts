@@ -122,6 +122,7 @@ test('every view registered in navigation has a renderer', async () => {
   const auditSource = await readFile(path.join(ADMIN_DIR, 'audit-view.js'), 'utf8');
   const couponsSource = await readFile(path.join(ADMIN_DIR, 'coupons-view.js'), 'utf8');
   const linksSource = await readFile(path.join(ADMIN_DIR, 'links-view.js'), 'utf8');
+  const vpnPolicySource = await readFile(path.join(ADMIN_DIR, 'vpn-policy-view.js'), 'utf8');
   const exported = new Set([
     ...declaredExports(viewsSource),
     ...declaredExports(settingsSource),
@@ -132,6 +133,7 @@ test('every view registered in navigation has a renderer', async () => {
     ...declaredExports(auditSource),
     ...declaredExports(couponsSource),
     ...declaredExports(linksSource),
+    ...declaredExports(vpnPolicySource),
   ]);
 
   for (const [, , , renderer] of entries) {
