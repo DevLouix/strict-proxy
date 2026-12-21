@@ -34,6 +34,8 @@ const EXPECTED_TABLES = [
   'subscriptions',
   'usage_rollups',
   'users',
+  'vpn_check_events',
+  'vpn_policy_rules',
   'vpn_sessions',
 ];
 

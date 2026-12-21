@@ -99,6 +99,13 @@
       "when": 1795496400000,
       "tag": "0013_gatekeeper_key_site_url",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1795582800000,
+      "tag": "0014_vpn_check_policy",
+      "breakpoints": true
     }
   ]
 }
