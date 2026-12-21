@@ -598,3 +598,61 @@ export const gatekeeperKeys = pgTable(
     index('gatekeeper_keys_active_idx').on(t.active),
   ],
 );
+
+/**
+ * Operator-managed allow/bypass/deny rules evaluated first in the VPN Check
+ * policy flow (IP, CIDR, ASN, or ISO country code).
+ */
+export const vpnPolicyRules = pgTable(
+  'vpn_policy_rules',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    /** 'ip' | 'cidr' | 'asn' | 'country' */
+    type: text('type').notNull(),
+    value: text('value').notNull(),
+    /** 'bypass' | 'allow' | 'deny' */
+    action: text('action').notNull(),
+    label: text('label').notNull().default(''),
+    enabled: boolean('enabled').notNull().default(true),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('vpn_policy_rules_enabled_idx').on(t.enabled),
+    index('vpn_policy_rules_type_value_idx').on(t.type, t.value),
+  ],
+);
+
+/**
+ * Detection and enforcement events emitted by `/api/v1/gatekeeper/vpn-check`
+ * and admin simulations so operators can audit bypasses and blocked VPNs.
+ */
+export const vpnCheckEvents = pgTable(
+  'vpn_check_events',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    siteKeyId: uuid('site_key_id').references(() => gatekeeperKeys.id, { onDelete: 'set null' }),
+    siteName: text('site_name'),
+    clientIp: text('client_ip'),
+    verdict: text('verdict').notNull(),
+    allowed: boolean('allowed').notNull(),
+    isVpn: boolean('is_vpn').notNull().default(false),
+    isOwnVpn: boolean('is_own_vpn').notNull().default(false),
+    bypassed: boolean('bypassed').notNull().default(false),
+    riskScore: integer('risk_score').notNull().default(0),
+    riskLevel: text('risk_level').notNull().default('clean'),
+    category: text('category').notNull().default('clean'),
+    policyMode: text('policy_mode').notNull().default('enforce'),
+    asn: text('asn'),
+    country: text('country'),
+    signals: jsonb('signals').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    requestPath: text('request_path'),
+    userAgent: text('user_agent'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('vpn_check_events_created_idx').on(t.createdAt),
+    index('vpn_check_events_verdict_idx').on(t.verdict),
+    index('vpn_check_events_site_idx').on(t.siteKeyId),
+  ],
+);

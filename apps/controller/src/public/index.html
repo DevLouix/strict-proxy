@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0d12">
 <meta name="robots" content="noindex">
 <title>StrictProxy Controller</title>
 <style>
@@ -45,7 +46,7 @@
   .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
   .card h2 { margin: 0 0 6px; font-size: 18px; }
   .card p { margin: 0; color: var(--muted); font-size: 14px; }
-  a.card { display: block; color: inherit; text-decoration: none; transition: border-color .15s ease, transform .15s ease; }
+  a.card { display: block; color: inherit; text-decoration: none; touch-action: manipulation; transition: border-color .15s ease, transform .15s ease; }
   a.card:hover { border-color: var(--accent); transform: translateY(-2px); }
   .go { display: inline-block; margin-top: 14px; color: var(--accent); font-size: 14px; font-weight: 600; }
   .abis { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
@@ -65,12 +66,15 @@
   footer { margin-top: 28px; color: var(--muted); font-size: 13px; line-height: 1.8; overflow-wrap: anywhere; }
   footer a { color: var(--muted); }
   @media (max-width: 600px) {
-    main { width: calc(100% - 28px); padding: 32px 0 36px; }
+    main {
+      width: calc(100% - 28px);
+      padding: max(28px, env(safe-area-inset-top)) env(safe-area-inset-right) max(36px, env(safe-area-inset-bottom)) env(safe-area-inset-left);
+    }
     .lede { margin-bottom: 22px; font-size: 15px; }
     .card { padding: 16px; border-radius: 14px; }
     .status { align-items: flex-start; }
     .status .dot { margin-top: 5px; }
-    .abi { min-height: 42px; padding: 8px 16px; }
+    .abi { min-height: 44px; padding: 8px 16px; touch-action: manipulation; }
   }
 </style>
 </head>
@@ -91,9 +95,21 @@
   </section>
 
   <div class="grid">
+    <a class="card" href="/admin#vpn-policy">
+      <h2>VPN Shield — Policy Flow</h2>
+      <p>Enforce enterprise VPN blocking, allow your own StrictProxy fleet to bypass, customize Access Denied routing, and simulate traffic live.</p>
+      <span class="go">Open VPN Shield →</span>
+    </a>
+
+    <a class="card" href="/vpn-demo">
+      <h2>Live SDK Enforcement Demo</h2>
+      <p>Test the real <code>@strict-proxy/gatekeeper</code> middleware against Mullvad, Tor, AWS, spoofed headers, and your own StrictProxy exit.</p>
+      <span class="go">Try /vpn-demo →</span>
+    </a>
+
     <a class="card" href="/admin">
       <h2>Admin console</h2>
-      <p>Users, nodes, plans, subscriptions and client release publishing.</p>
+      <p>Users, nodes, Gatekeeper keys, policy overrides, and audit logs.</p>
       <span class="go">Open /admin →</span>
     </a>
 

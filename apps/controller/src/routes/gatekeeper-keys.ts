@@ -32,6 +32,8 @@ import {
   rotateGatekeeperKey,
   verifyGatekeeperKey,
 } from '../services/gatekeeper-keys.js';
+import { effectivePolicyForSite } from '@strict-proxy/types';
+import { createDbVpnCheckStore, signVpnPolicyBundle } from '../services/vpn-check.js';
 
 interface Ctx {
   db: Db;
@@ -100,6 +102,14 @@ export function buildGatekeeperKeysRouter(ctx: Ctx): Router {
       const payload = { generatedAt, expiresAt, ips };
       const signature = signJson(loadSigningPrivateKey(ctx.cfg.signingPrivateKeyPem), payload);
 
+      const vpnStore = createDbVpnCheckStore(ctx.db, ctx.cfg);
+      const [globalVpnPolicy, siteOverride] = await Promise.all([
+        vpnStore.getPolicy(),
+        vpnStore.getSiteOverride(site.id),
+      ]);
+      const effectiveVpnPolicy = effectivePolicyForSite(globalVpnPolicy, siteOverride);
+      const vpnPolicyBundle = signVpnPolicyBundle(ctx.cfg, effectiveVpnPolicy, ips, site.id, 300);
+
       res.json({
         site,
         keyId: ctx.cfg.signingKeyId,
@@ -107,6 +117,7 @@ export function buildGatekeeperKeysRouter(ctx: Ctx): Router {
         publicKeyPem: signingPublicKeyPem(),
         ...payload,
         signature,
+        vpnPolicy: vpnPolicyBundle,
       });
     }),
   );

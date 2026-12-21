@@ -33,6 +33,7 @@ export const NAV_GROUPS = [
     items: [
       { id: 'nodes', icon: 'server' },
       { id: 'enrollments', icon: 'key' },
+      { id: 'vpn-policy', icon: 'shield' },
       { id: 'links', icon: 'link' },
       { id: 'client-apps', icon: 'smartphone' },
     ],

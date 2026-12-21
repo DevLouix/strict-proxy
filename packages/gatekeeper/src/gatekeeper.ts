@@ -25,6 +25,14 @@ import type {
   RefreshOptions,
   SubscriptionTier,
 } from './types.js';
+import {
+  defaultSdkVpnPolicy,
+  evaluateLocalVpnShield,
+  type SignedVpnPolicyBundle,
+  type VpnCheckInitOptions,
+  type VpnCheckResult,
+  type VpnPolicyConfig,
+} from './vpn-shield.js';
 
 /** Numeric ordering of StrictProxy plans (higher includes lower). */
 export const TIER_RANK: Record<SubscriptionTier, number> = {
@@ -500,10 +508,13 @@ export class Gatekeeper {
   private readonly trustForwardedFor: boolean;
   private readonly trustedProxyHops?: number;
   private readonly failureClosed: boolean;
+  private readonly vpnCheckOpts?: VpnCheckInitOptions;
   private readonly fetchFn?: typeof fetch;
   private readonly log: (msg: string, meta?: unknown) => void;
 
   private cache: CacheEntry | null = null;
+  private cachedVpnPolicy: VpnPolicyConfig | null = null;
+  private cachedVpnPolicyExpiresAtMs = 0;
   private inFlight: Promise<Set<string>> | null = null;
   private discoveredKeys: Record<string, string> | null = null;
   private discoveringKeys: Promise<Record<string, string>> | null = null;
@@ -590,6 +601,7 @@ export class Gatekeeper {
     this.trustForwardedFor = options.trustForwardedFor ?? false;
     this.trustedProxyHops = options.trustedProxyHops;
     this.failureClosed = (options.failureMode ?? 'closed') === 'closed';
+    this.vpnCheckOpts = options.vpnCheck;
     this.fetchFn = options.fetchImpl;
     this.log =
       options.logger === false
@@ -756,6 +768,22 @@ export class Gatekeeper {
       (Object.keys(this.pinnedKeys).length > 0 ? this.pinnedKeys[body.keyId] : normalizedPem);
     if (!verifyKeyPem) {
       throw new Error(`unknown signing key id: ${body.keyId}`);
+    }
+    if (body.vpnPolicy && body.vpnPolicy.signature && body.vpnPolicy.policy) {
+      const vp: SignedVpnPolicyBundle = body.vpnPolicy;
+      const vpPayload = {
+        version: vp.version,
+        generatedAt: vp.generatedAt,
+        expiresAt: vp.expiresAt,
+        siteId: vp.siteId,
+        policy: vp.policy,
+        fleetIps: vp.fleetIps,
+      };
+      const vpKey = this.pinnedSingleKey ?? (Object.keys(this.pinnedKeys).length > 0 ? this.pinnedKeys[vp.keyId] : normalizedPem);
+      if (vpKey && verifyJson(loadSigningPublicKey(vp.keyId, vpKey), vpPayload, vp.signature)) {
+        this.cachedVpnPolicy = vp.policy;
+        this.cachedVpnPolicyExpiresAtMs = Date.parse(vp.expiresAt) || Date.now() + 300_000;
+      }
     }
     return this.verifySignedIpPayload(body, verifyKeyPem);
   }
@@ -1234,6 +1262,244 @@ export class Gatekeeper {
     );
   }
 
+  /** Fetches and verifies the controller's signed VPN policy bundle (with cache fallback). */
+  async getVpnPolicy(opts: { force?: boolean } = {}): Promise<VpnPolicyConfig> {
+    if (!opts.force && this.cachedVpnPolicy && this.cachedVpnPolicyExpiresAtMs > Date.now()) {
+      return this.cachedVpnPolicy;
+    }
+    try {
+      const url = `${this.controllerBaseUrl}/api/v1/network/vpn-policy`;
+      const res = await this.safeFetch(url);
+      if (res.ok) {
+        const bundle = (await res.json()) as SignedVpnPolicyBundle;
+        const keys = await this.resolveKeys();
+        const keyPem = this.keyPemFor(keys, bundle.keyId);
+        if (keyPem) {
+          const payload = {
+            version: bundle.version,
+            generatedAt: bundle.generatedAt,
+            expiresAt: bundle.expiresAt,
+            siteId: bundle.siteId,
+            policy: bundle.policy,
+            fleetIps: bundle.fleetIps,
+          };
+          if (verifyJson(loadSigningPublicKey(bundle.keyId, keyPem), payload, bundle.signature)) {
+            this.cachedVpnPolicy = bundle.policy;
+            this.cachedVpnPolicyExpiresAtMs = Date.parse(bundle.expiresAt) || Date.now() + 60_000;
+            return bundle.policy;
+          }
+        }
+      }
+    } catch (err) {
+      this.log('vpn policy fetch failed; using cached/default policy', err);
+    }
+    return this.cachedVpnPolicy ?? defaultSdkVpnPolicy();
+  }
+
+  /**
+   * Evaluates an incoming request against the Enterprise VPN Shield policy.
+   *
+   * Automatically allows verified StrictProxy fleet exit nodes to bypass
+   * (when enabled by admin policy) and blocks unauthorized VPNs, Tor, proxies,
+   * and datacenter egress with a structured `VPN_DETECTED_ACCESS_DENIED` result
+   * (including a branded HTML error page for browser requests).
+   */
+  async checkVpn(
+    input: AuthInput & { asn?: string | null; path?: string; userAgent?: string },
+    overrideOpts?: VpnCheckInitOptions,
+  ): Promise<VpnCheckResult> {
+    const opts = { ...(this.vpnCheckOpts ?? {}), ...(overrideOpts ?? {}) };
+    const xff = readHeader(input.headers, 'x-forwarded-for');
+    const ip = extractClientIp(input.ip, xff, this.trustForwardedFor, this.trustedProxyHops);
+
+    let fleetIps = new Set<string>();
+    try {
+      fleetIps = await this.getIpSet();
+    } catch (err) {
+      this.log('fleet IP list unavailable during VPN check', err);
+    }
+
+    const tokenFound = extractTokenWithSource(
+      input.headers,
+      input.query,
+      this.entitlementHeader,
+      this.entitlementQueryParam,
+      this.entitlementCookie,
+    );
+    let hasValidOwnEntitlement = false;
+    let entitlementTier: string | null = null;
+    if (tokenFound?.token) {
+      const verified = this.verifyToken(tokenFound.token);
+      if (verified.ok && verified.entitlement) {
+        hasValidOwnEntitlement = true;
+        entitlementTier = verified.entitlement.tier;
+      }
+    }
+
+    const checkMode = opts.checkMode ?? (this.apiKey ? 'hybrid' : 'local');
+    if ((checkMode === 'remote' || checkMode === 'hybrid') && this.apiKey) {
+      try {
+        this.assertSafeTransport('gatekeeper vpn-check');
+        const url = `${this.controllerBaseUrl}/api/v1/gatekeeper/vpn-check`;
+        const plainHeaders: Record<string, string | string[] | undefined> = {};
+        if (input.headers) {
+          if (typeof (input.headers as Headers).forEach === 'function') {
+            (input.headers as Headers).forEach((v, k) => {
+              plainHeaders[k] = v;
+            });
+          } else {
+            Object.assign(plainHeaders, input.headers);
+          }
+        }
+        const res = await this.safeFetch(url, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${this.apiKey}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            ip,
+            headers: plainHeaders,
+            hasValidOwnEntitlement,
+            entitlementTier,
+            asn: input.asn ?? null,
+            path: input.path ?? null,
+            userAgent: input.userAgent ?? readHeader(input.headers, 'user-agent') ?? null,
+          }),
+        });
+        if (res.ok) {
+          const remote = (await res.json()) as Record<string, unknown>;
+          const allowed = Boolean(remote.allowed);
+          const result: VpnCheckResult = {
+            allowed,
+            ip: typeof remote.ip === 'string' ? remote.ip : ip,
+            isVpn: Boolean(remote.isVpn),
+            isOwnVpn: Boolean(remote.isOwnVpn),
+            bypassed: Boolean(remote.bypassed),
+            verdict: (remote.verdict as VpnCheckResult['verdict']) ?? (allowed ? 'allow' : 'deny_vpn_detected'),
+            riskScore: Number(remote.riskScore ?? 0),
+            riskLevel: (remote.riskLevel as VpnCheckResult['riskLevel']) ?? 'clean',
+            policyMode: (remote.policyMode as VpnCheckResult['policyMode']) ?? 'enforce',
+            category: (remote.category as VpnCheckResult['category']) ?? 'clean',
+            matchedRule: (remote.matchedRule as VpnCheckResult['matchedRule']) ?? null,
+            asn: typeof remote.asn === 'string' ? remote.asn : null,
+            provider: typeof remote.provider === 'string' ? remote.provider : null,
+            country: typeof remote.country === 'string' ? remote.country : null,
+            signals: Array.isArray(remote.signals) ? (remote.signals as VpnCheckResult['signals']) : [],
+            status: Number(remote.httpStatus ?? (allowed ? 200 : 403)),
+            code: typeof remote.errorCode === 'string' ? remote.errorCode : null,
+            title: typeof remote.errorTitle === 'string' ? remote.errorTitle : null,
+            message: typeof remote.errorMessage === 'string' ? remote.errorMessage : null,
+            redirectUrl: typeof remote.redirectUrl === 'string' ? remote.redirectUrl : null,
+            body: !allowed
+              ? {
+                  error: remote.errorMessage ?? 'VPN Detected — Access Denied',
+                  title: remote.errorTitle ?? 'VPN Detected — Access Denied',
+                  code: remote.errorCode ?? 'VPN_DETECTED_ACCESS_DENIED',
+                  ip: remote.ip ?? ip,
+                  riskScore: Number(remote.riskScore ?? 0),
+                  riskLevel: remote.riskLevel ?? 'high',
+                  category: remote.category ?? 'commercial_vpn',
+                }
+              : null,
+            html: typeof remote.html === 'string' ? remote.html : null,
+            source: 'remote',
+            evaluatedAt: typeof remote.evaluatedAt === 'string' ? remote.evaluatedAt : new Date().toISOString(),
+          };
+          if (!result.allowed) opts.onDeny?.(result);
+          else if (result.bypassed) opts.onBypass?.(result);
+          return result;
+        }
+      } catch (err) {
+        if (checkMode === 'remote') {
+          this.log('remote vpn-check failed', err);
+          if (this.failureClosed) {
+            const policy = await this.getVpnPolicy();
+            const failed = evaluateLocalVpnShield({ ip, headers: input.headers, fleetIps, policy, opts, hasValidOwnEntitlement, asn: input.asn });
+            return failed;
+          }
+        }
+      }
+    }
+
+    const policy = await this.getVpnPolicy();
+    const localResult = evaluateLocalVpnShield({
+      ip,
+      headers: input.headers,
+      fleetIps,
+      policy,
+      opts,
+      hasValidOwnEntitlement,
+      asn: input.asn,
+    });
+    const finalResult: VpnCheckResult = {
+      ...localResult,
+      source: checkMode === 'hybrid' && this.apiKey ? 'hybrid' : 'local',
+    };
+    if (!finalResult.allowed) opts.onDeny?.(finalResult);
+    else if (finalResult.bypassed) opts.onBypass?.(finalResult);
+    return finalResult;
+  }
+
+  /**
+   * Express / Connect middleware that enforces the Enterprise VPN Shield check.
+   *
+   * - Allows normal residential users and verified StrictProxy VPN exit nodes.
+   * - Routes unauthorized VPN/proxy/Tor traffic to a branded HTML error page
+   *   (`VPN Detected — Access Denied`) for browser requests, structured `403`
+   *   JSON for API requests, or a 302 redirect when configured by admin.
+   */
+  enforceVpn(overrideOpts?: VpnCheckInitOptions): ExpressLikeMiddleware {
+    return (req: ExpressLikeRequest, res: ExpressLikeResponse, next: ExpressLikeNext): void => {
+      const headers: Record<string, string | string[] | undefined> = {
+        ...requestHeadersFromExpress(req),
+      };
+      const reqAny = req as ExpressLikeRequest & { path?: string; url?: string };
+      void this.checkVpn(
+        {
+          ip: req.socket?.remoteAddress ?? null,
+          headers,
+          query: req.query,
+          secure: req.secure,
+          path: reqAny.path ?? reqAny.url,
+          userAgent: readHeader(headers, 'user-agent'),
+        },
+        overrideOpts,
+      )
+        .then((result) => {
+          res.setHeader?.('X-StrictProxy-VPN-Verdict', result.verdict);
+          res.setHeader?.('X-StrictProxy-VPN-Risk', String(result.riskScore));
+          if (result.allowed) {
+            (req as ExpressLikeRequest & { strictProxyVpn?: VpnCheckResult }).strictProxyVpn = result;
+            next();
+            return;
+          }
+          if (result.redirectUrl) {
+            res.redirect(302, result.redirectUrl);
+            return;
+          }
+          const accept = (readHeader(headers, 'accept') ?? '').toLowerCase();
+          const wantsHtml = accept.includes('text/html') && Boolean(result.html);
+          if (wantsHtml && result.html) {
+            if (typeof res.setHeader === 'function') {
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            }
+            const statusResp = res.status(result.status);
+            if (typeof statusResp.type === 'function') {
+              statusResp.type('html').send(result.html);
+              return;
+            }
+            if (typeof statusResp.send === 'function') {
+              statusResp.send(result.html);
+              return;
+            }
+          }
+          res.status(result.status).json(result.body);
+        })
+        .catch(next);
+    };
+  }
+
   /**
    * Express / Connect middleware.
    *
@@ -1243,31 +1509,45 @@ export class Gatekeeper {
    */
   auth(tierOrOptions?: SubscriptionTier | GatekeeperRouteOptions): ExpressLikeMiddleware {
     return (req: ExpressLikeRequest, res: ExpressLikeResponse, next: ExpressLikeNext): void => {
-      void this.verify(req, tierOrOptions)
-        .then((decision) => {
-          if (!decision.allowed) {
-            if (decision.redirectUrl) {
-              res.redirect(302, decision.redirectUrl);
+      const runAuth = () => {
+        void this.verify(req, tierOrOptions)
+          .then((decision) => {
+            if (!decision.allowed) {
+              if (decision.redirectUrl) {
+                res.redirect(302, decision.redirectUrl);
+                return;
+              }
+              const custom =
+                typeof tierOrOptions === 'object' && tierOrOptions?.denyResponse && 'status' in tierOrOptions.denyResponse
+                  ? tierOrOptions.denyResponse
+                  : this.denyResponse && 'status' in this.denyResponse
+                    ? this.denyResponse
+                    : undefined;
+              res.status(decision.status).json(custom ? custom.body : decision.body);
               return;
             }
-            const custom =
-              typeof tierOrOptions === 'object' && tierOrOptions?.denyResponse && 'status' in tierOrOptions.denyResponse
-                ? tierOrOptions.denyResponse
-                : this.denyResponse && 'status' in this.denyResponse
-                  ? this.denyResponse
-                  : undefined;
-            res.status(decision.status).json(custom ? custom.body : decision.body);
+            if (decision.setCookie) {
+              appendSetCookie(res, decision.setCookie);
+            }
+            if (decision.user) {
+              req.strictProxy = decision.user;
+            }
+            next();
+          })
+          .catch(next);
+      };
+
+      if (this.vpnCheckOpts?.enforceInAuth) {
+        this.enforceVpn(this.vpnCheckOpts)(req, res, (err) => {
+          if (err) {
+            next(err);
             return;
           }
-          if (decision.setCookie) {
-            appendSetCookie(res, decision.setCookie);
-          }
-          if (decision.user) {
-            req.strictProxy = decision.user;
-          }
-          next();
-        })
-        .catch(next);
+          runAuth();
+        });
+        return;
+      }
+      runAuth();
     };
   }
 }

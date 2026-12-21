@@ -10,6 +10,7 @@ import { settingsView } from './settings-view.js';
 import { plansView, subscriptionsView } from './billing-ops-view.js';
 import { couponsView } from './coupons-view.js';
 import { linksView } from './links-view.js';
+import { vpnPolicyView } from './vpn-policy-view.js';
 import { clientAppsView } from './client-apps-view.js';
 import { disputesView } from './disputes-view.js';
 import { auditView } from './audit-view.js';
@@ -23,6 +24,7 @@ const VIEWS = [
   { id: 'users', label: 'Users', render: usersView },
   { id: 'nodes', label: 'Nodes', render: nodesView },
   { id: 'enrollments', label: 'Enrollments', render: enrollmentsView },
+  { id: 'vpn-policy', label: 'VPN Shield', render: vpnPolicyView },
   { id: 'payments', label: 'Payments', render: paymentsView },
   { id: 'disputes', label: 'Disputes', render: disputesView },
   { id: 'audit', label: 'Audit log', render: auditView },
@@ -41,20 +43,34 @@ function loginScreen() {
   const password = h('input', { type: 'password', placeholder: '••••••••••', autocomplete: 'current-password' });
   const error = h('p', { class: 'muted small', style: 'min-height:18px' });
   const submit = h('button', { class: 'btn primary', type: 'submit' }, 'Sign in');
+  const subtitle = h('p', { class: 'sub' }, 'Sign in with an administrator account.');
+  let bootstrapMode = false;
 
   const form = h('form', {
     onSubmit: async (e) => {
       e.preventDefault();
       error.textContent = '';
       submit.disabled = true;
-      submit.textContent = 'Signing in…';
+      submit.textContent = bootstrapMode ? 'Creating admin…' : 'Signing in…';
       try {
+        if (bootstrapMode) {
+          const res = await fetch('/api/v1/auth/bootstrap', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ email: email.value.trim(), password: password.value }),
+          });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(body.error || `Setup failed (${res.status})`);
+          await api.login(email.value.trim(), password.value);
+          await boot();
+          return;
+        }
         await api.login(email.value.trim(), password.value);
         await boot();
       } catch (err) {
         error.textContent = err.message || 'Sign-in failed';
         submit.disabled = false;
-        submit.textContent = 'Sign in';
+        submit.textContent = bootstrapMode ? 'Create Admin Account' : 'Sign in';
       }
     },
   },
@@ -68,12 +84,25 @@ function loginScreen() {
     h('div', { class: 'login-wrap' },
       h('div', { class: 'login-card' },
         h('h1', {}, 'StrictProxy Admin'),
-        h('p', { class: 'sub' }, 'Sign in with an administrator account.'),
+        subtitle,
         form,
       ),
     ),
   );
   email.focus();
+
+  fetch('/api/v1/auth/bootstrap-status')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((info) => {
+      if (info && info.needsSetup) {
+        bootstrapMode = true;
+        subtitle.textContent = 'First-run setup: claim the administrator account (min 10 characters).';
+        password.placeholder = 'Choose a strong admin password';
+        password.autocomplete = 'new-password';
+        submit.textContent = 'Create Admin Account';
+      }
+    })
+    .catch(() => undefined);
 }
 
 let currentView = 'overview';
@@ -101,6 +130,7 @@ async function renderView(viewId) {
   try {
     const node = await view.render(api, () => renderView(view.id));
     mount(main, node);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
       clearSession();
@@ -116,9 +146,31 @@ async function renderView(viewId) {
 }
 
 /** Close the mobile drawer; safe to call on desktop. */
-function closeDrawer() {
+function closeDrawer(restoreFocus = false) {
+  const wasOpen = document.body.classList.contains('nav-open');
   document.body.classList.remove('nav-open');
   menuButton?.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && wasOpen) menuButton?.focus();
+}
+
+/** Attach horizontal swipe-left gesture to close the mobile drawer. */
+function bindDrawerSwipe(el) {
+  let startX = 0;
+  let startY = 0;
+  let tracking = false;
+  el.addEventListener('touchstart', (e) => {
+    if (!document.body.classList.contains('nav-open') || e.touches.length !== 1) return;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    tracking = true;
+  }, { passive: true });
+  el.addEventListener('touchend', (e) => {
+    if (!tracking || e.changedTouches.length !== 1) return;
+    tracking = false;
+    const dx = e.changedTouches[0].clientX - startX;
+    const dy = Math.abs(e.changedTouches[0].clientY - startY);
+    if (dx < -55 && dy < 70) closeDrawer(false);
+  }, { passive: true });
 }
 
 /** Two-letter monogram for the account card. */
@@ -148,6 +200,10 @@ function shell(email) {
     onClick: () => {
       const open = document.body.classList.toggle('nav-open');
       menuButton.setAttribute('aria-expanded', String(open));
+      if (open) {
+        const firstFocusable = document.querySelector('#sidebar .nav-item, #sidebar input');
+        if (firstFocusable instanceof HTMLElement) firstFocusable.focus();
+      }
     },
   }, navIcon('menu', 'menu-ico'));
 
@@ -193,10 +249,12 @@ function shell(email) {
           }, navIcon('logout', 'signout-ico')),
         ),
       ),
-      h('div', { class: 'nav-backdrop', onClick: closeDrawer }),
+      h('div', { class: 'nav-backdrop', onClick: () => closeDrawer(true) }),
       h('main', { class: 'main', id: 'main' }),
     ),
   );
+  const drawer = document.getElementById('sidebar');
+  if (drawer) bindDrawerSwipe(drawer);
 }
 
 document.addEventListener('keydown', (event) => {
@@ -209,7 +267,7 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     sidebar?.focusSearch();
   }
-  if (event.key === 'Escape') closeDrawer();
+  if (event.key === 'Escape') closeDrawer(true);
 });
 
 async function boot() {

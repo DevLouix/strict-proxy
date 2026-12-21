@@ -10,3 +10,4 @@ export {
   requireBool,
   optionalBool,
 } from './env.js';
+export * from './vpn-policy.js';

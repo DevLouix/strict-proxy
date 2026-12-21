@@ -28,6 +28,7 @@ export interface GatekeeperBootstrapResponse extends PublicIpsResponse {
   };
   algorithm: string;
   publicKeyPem: string;
+  vpnPolicy?: import('./vpn-shield.js').SignedVpnPolicyBundle;
 }
 
 /** Response from `POST /api/v1/gatekeeper/pass-session` (RFC 9126 PAR browser handoff). */
@@ -98,7 +99,8 @@ export type DenialReason =
   | 'ip'
   | 'entitlement_missing'
   | 'entitlement_invalid'
-  | 'tier_insufficient';
+  | 'tier_insufficient'
+  | 'vpn_detected';
 
 export type DenyResponseConfig =
   | { status: number; body: unknown }
@@ -201,6 +203,8 @@ export interface GatekeeperInitOptions {
   trustedProxyHops?: number;
   /** Behaviour when the controller allowlist cannot be refreshed: `'closed'` (default) or `'open'`. */
   failureMode?: 'open' | 'closed';
+  /** Enterprise VPN Check & StrictProxy Bypass configuration. */
+  vpnCheck?: import('./vpn-shield.js').VpnCheckInitOptions;
   /** Custom `fetch` implementation (useful for testing or custom agents). */
   fetchImpl?: typeof fetch;
   /**
@@ -258,9 +262,12 @@ export interface AuthDeniedDecision {
     | 'GATEKEEPER_DENIED'
     | 'GATEKEEPER_ENTITLEMENT_REQUIRED'
     | 'GATEKEEPER_ENTITLEMENT_INVALID'
-    | 'GATEKEEPER_TIER_INSUFFICIENT';
+    | 'GATEKEEPER_TIER_INSUFFICIENT'
+    | 'VPN_DETECTED_ACCESS_DENIED'
+    | string;
   body: Record<string, unknown>;
   redirectUrl?: string;
+  html?: string;
 }
 
 export type GatekeeperAuthMode = 'api-key' | 'pinned-key' | 'auto-public-key';
@@ -290,8 +297,14 @@ export interface ExpressLikeRequest {
 }
 
 export interface ExpressLikeResponse {
-  status(code: number): { json(body: unknown): unknown };
+  status(code: number): {
+    json(body: unknown): unknown;
+    send?(body: unknown): unknown;
+    type?(contentType: string): { send(body: unknown): unknown };
+  };
   json(body: unknown): unknown;
+  send?(body: unknown): unknown;
+  type?(contentType: string): { send(body: unknown): unknown };
   redirect(status: number, url: string): unknown;
   append?(field: string, value: string): unknown;
   setHeader?(name: string, value: string | string[]): unknown;
